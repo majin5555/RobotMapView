@@ -49,6 +49,7 @@ import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
  * 地图画布（3D 建图 View）
@@ -69,18 +70,24 @@ open class CreateMapView3D(context: Context, attrs: AttributeSet) : SurfaceView(
         private const val MAX_MAP_EDGE = 3000
 
         /**
+         * 解码阶段的像素预算（RGB_565 约 2 字节/像素，12M 像素 ≈ 24MB）。
+         * 解码结果超过该预算时再降一档采样，保证超大图不会在解码阶段 OOM。
+         * 真实车图（≤4000px）不会触发，不损失清晰度。
+         */
+        private const val MAX_DECODE_PIXELS = 12_000_000L
+
+        /**
          * 上激光帧位姿的"主导窗口"：这段时间内机器人图标以激光帧位姿为准（与点云同源），
          * 页面推的车体位姿被忽略；超过该窗口（上激光停发）则恢复由车体坐标驱动。
          */
         private const val UP_LASER_POSE_HOLD_MS = 1000L
     }
 
-    /** 解码结果：位图 + 原始像素尺寸 + 补偿缩放比 */
+    /** 解码结果：位图 + 地图原始像素尺寸（绘制时按 x/y 各自比例还原，不做单值近似） */
     private class DecodedMap(
         val bitmap: Bitmap,
         val width: Int,
-        val height: Int,
-        val drawScale: Float
+        val height: Int
     )
 
     // 当前工作模式
@@ -390,8 +397,9 @@ open class CreateMapView3D(context: Context, attrs: AttributeSet) : SurfaceView(
             mapHeight = mapData.height
         }
         if (res <= 0.0001f) res = 0.05f
-        // 地图元数据未就绪（尚未收到首帧激光数据）时不绘制
-        if (mapHeight <= 0f) return
+        // 与 MapOutline3DGL.rebuildGridVertices 保持一致：mapHeight<=0 也要画。
+        // 3D 建图页没有底图，height 常为 0；此时 py=-wy/res 仍是合法变换，
+        // 且与 updateMVPMatrix 同源，网格与点云/机器人不会错位。
 
         // 世界坐标 -> 地图像素坐标：px=(wx-originX)/res, py=height-(wy-originY)/res
         mGridWorldToPixelMatrix.reset()
@@ -963,10 +971,11 @@ open class CreateMapView3D(context: Context, attrs: AttributeSet) : SurfaceView(
      * yamlPath yaml文件路径
      *
      * 解码压缩说明（原始 png / yaml 文件不做任何修改）：
-     * 1. 先只读尺寸，再按 2 的整数倍采样率解码，保证解码后最大边 ≤ [MAX_MAP_EDGE]；
+     * 1. 先只读尺寸，再按 2 的整数倍采样"粗降"（只降到不超过 2×[MAX_MAP_EDGE] 为止，
+     *    避免 3002 这种只超几像素的图被直接除以 2），最后等比缩到最大边 [MAX_MAP_EDGE]；
      * 2. yaml 仍按**原始像素尺寸**解析，因此 mSrf.mapData.width/height/resolution 的语义原样保留，
      *    世界坐标↔像素坐标的换算、GL 的 MVP、激光点、机器人全部不受影响；
-     * 3. 解码缩放比交给 PngMapView / GL 在绘制阶段补偿（drawScale），屏幕显示位置与尺寸完全不变。
+     * 3. 地图原始像素宽高交给 PngMapView / GL，绘制时按 x/y 各自比例还原，屏幕显示位置与尺寸完全不变。
      */
     fun loadMap(pngPath: String, yamlPath: String) {
         val file = File(pngPath)
@@ -987,14 +996,19 @@ open class CreateMapView3D(context: Context, attrs: AttributeSet) : SurfaceView(
                 decoded.height.toFloat(),
                 decoded.width.toFloat()
             )
-            setBitmap(mPngMapData, decoded.bitmap, decoded.drawScale)
+            setBitmap(mPngMapData, decoded.bitmap)
         }
     }
 
     /**
      * 解码 png 地图位图。
-     * 采用 inSampleSize（2 的整数倍）先降采样，既省内存又比 createScaledBitmap 少一次大图分配；
-     * 采样比取整数还能让 drawScale 恰好是 1/2、1/4…，绘制时不会出现半像素采样抖动。
+     *
+     * 策略（两段式，避免"超一点就砍一半"）：
+     * 1. 先用 inSampleSize 粗降，只保证解码结果不超过 2×[MAX_MAP_EDGE]，
+     *    这样 3002 这种只超几像素的图仍然是原尺寸解码，不会被除以 2；
+     * 2. 解码像素数超过 [MAX_DECODE_PIXELS] 时再降一档（内存护栏，超大图才会触发）；
+     * 3. 最后用 createScaledBitmap 等比缩到最大边 ≤ [MAX_MAP_EDGE]（只缩不放），
+     *    例如 3002×1401 → 3000×1400，只损失 0.07% 分辨率。
      */
     private fun decodeMapBitmap(pngPath: String): DecodedMap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -1004,7 +1018,10 @@ open class CreateMapView3D(context: Context, attrs: AttributeSet) : SurfaceView(
         if (srcWidth <= 0 || srcHeight <= 0) return null
 
         var sample = 1
-        while (maxOf(srcWidth, srcHeight) / sample > MAX_MAP_EDGE) {
+        // 内存护栏：按"解码后的像素数"估算，超预算就再降一档采样
+        while (sample < 64 &&
+            (srcWidth.toLong() / sample) * (srcHeight.toLong() / sample) > MAX_DECODE_PIXELS
+        ) {
             sample *= 2
         }
 
@@ -1013,31 +1030,51 @@ open class CreateMapView3D(context: Context, attrs: AttributeSet) : SurfaceView(
             inPreferredConfig = Bitmap.Config.RGB_565
             inScaled = false
         }
-        val bitmap = try {
+        var bitmap = try {
             BitmapFactory.decodeFile(pngPath, opts)
         } catch (e: Exception) {
             Log.e(TAG, "decodeMapBitmap: ${e.message}")
             null
         } ?: return null
-        if (bitmap.width <= 0 || bitmap.height <= 0) return null
+        if (bitmap.width <= 0 || bitmap.height <= 0) {
+            bitmap.recycle()
+            return null
+        }
 
-        val drawScale = srcWidth.toFloat() / bitmap.width.toFloat()
+        // 精确等比缩到最大边 ≤ MAX_MAP_EDGE。只缩不放；缩放后立即回收中间图，避免同时占用两张。
+        val decodedMax = maxOf(bitmap.width, bitmap.height)
+        if (decodedMax > MAX_MAP_EDGE) {
+            val factor = MAX_MAP_EDGE.toFloat() / decodedMax.toFloat()
+            val targetW = (bitmap.width * factor).roundToInt().coerceIn(1, MAX_MAP_EDGE)
+            val targetH = (bitmap.height * factor).roundToInt().coerceIn(1, MAX_MAP_EDGE)
+            if (targetW != bitmap.width || targetH != bitmap.height) {
+                val scaled = try {
+                    Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+                } catch (e: Exception) {
+                    Log.e(TAG, "decodeMapBitmap scale: ${e.message}")
+                    null
+                }
+                if (scaled != null && scaled !== bitmap) {
+                    bitmap.recycle()
+                    bitmap = scaled
+                }
+            }
+        }
+
         Log.d(
             TAG,
-            "decodeMapBitmap: ${srcWidth}x$srcHeight sample=$sample " +
-                "-> ${bitmap.width}x${bitmap.height} drawScale=$drawScale"
+            "decodeMapBitmap: ${srcWidth}x$srcHeight sample=$sample -> ${bitmap.width}x${bitmap.height}"
         )
-        return DecodedMap(bitmap, srcWidth, srcHeight, drawScale)
+        return DecodedMap(bitmap, srcWidth, srcHeight)
     }
 
     /**
      * 设置地图数据信息
      * 设置地图
      *
-     * @param bitmap 实际参与绘制的位图
-     * @param drawScale 地图原始像素 / 位图像素，绘制时按该比例补偿
+     * @param bitmap 实际参与绘制的位图（可能是降低分辨率后的）
      */
-    private fun setBitmap(mapData: MapData, bitmap: Bitmap, drawScale: Float = 1f) {
+    private fun setBitmap(mapData: MapData, bitmap: Bitmap) {
         synchronized(mSrf.mapData) {
             mSrf.mapData.width = mapData.width
             mSrf.mapData.height = mapData.height
@@ -1050,7 +1087,8 @@ open class CreateMapView3D(context: Context, attrs: AttributeSet) : SurfaceView(
             initialOriginY = mapData.originY
             initialHeight = mapData.height
         }
-        mPngMapView?.setBitmap(bitmap, drawScale)
+        // 按"地图原始像素宽高"还原绘制尺寸，宽高各自换算，避免单值比例带来的 1px 漂移
+        mPngMapView?.setBitmap(bitmap, mapData.width, mapData.height)
         // 设置地图后自动居中显示
         setCentred()
     }
@@ -1420,7 +1458,9 @@ open class CreateMapView3D(context: Context, attrs: AttributeSet) : SurfaceView(
     internal fun getPngBitmapVersion(): Int = mPngMapView?.pngBitmapVersion ?: -1
 
     /** 底图解码缩放比（原始像素 / 位图像素） */
-    internal fun getPngDrawScale(): Float = mPngMapView?.pngDrawScale ?: 1f
+    internal fun getPngMapWidth(): Float = mPngMapView?.pngMapWidth ?: 0f
+
+    internal fun getPngMapHeight(): Float = mPngMapView?.pngMapHeight ?: 0f
 
     /** 底图偏移（单位：地图原始像素），扩展地图时使用 */
     internal fun getPngOffsetX(): Float = mPngMapView?.pngOffsetX ?: 0f

@@ -15,7 +15,7 @@ import androidx.core.graphics.withSave
  * 方案A（单 Surface）说明：
  * 底图不再只由本 View 绘制，MapOutline3DGL 也会直接读取这里的位图/矩阵/偏移/缩放，
  * 在同一个 GL Surface 上与点云、机器人一起输出。为兼容两种绘制路径，本类同时提供：
- *  - [copyMatrixInto] / [pngOffsetX] / [pngOffsetY] / [pngDrawScale] / [pngBitmap] 给 GL 侧读取
+ *  - [copyMatrixInto] / [pngOffsetX] / [pngOffsetY] / [pngMapWidth] / [pngMapHeight] / [pngBitmap] 给 GL 侧读取
  *  - [pngBitmapVersion] 供 GL 侧判断是否需要重传纹理
  */
 class PngMapView : View {
@@ -39,9 +39,11 @@ class PngMapView : View {
     @Volatile
     private var mPngBitmap: Bitmap? = null
 
-    // 解码缩放比 = 地图原始像素 / 位图实际像素（1f 表示未压缩）
+    // 地图原始像素宽高（位图可能被降采样，绘制时按 宽高/位图尺寸 各自补偿）
     @Volatile
-    private var drawScale = 1f
+    private var mapWidth = 0f
+    @Volatile
+    private var mapHeight = 0f
 
     // 位图版本号：换图或换缩放时自增，供 GL 侧判断是否需要重新上传纹理
     @Volatile
@@ -80,10 +82,14 @@ class PngMapView : View {
                     } else {
                         concat(mOuterMatrix)
                     }
-                    // 解码压缩后的位图需要用 drawScale 补偿回原始像素尺寸，
-                    // 保证世界坐标->像素坐标的映射与原图完全一致
-                    if (drawScale != 1f) {
-                        scale(drawScale, drawScale)
+                    // 降采样后的位图要按"原始像素宽高 / 位图宽高"各自补偿，
+                    // 保证世界坐标->像素坐标的映射与原图完全一致（不能用单值比例，否则高度会有亚像素漂移）
+                    val bw = it.width
+                    val bh = it.height
+                    if (bw > 0 && bh > 0 && mapWidth > 0f && mapHeight > 0f) {
+                        val sx = mapWidth / bw
+                        val sy = mapHeight / bh
+                        if (sx != 1f || sy != 1f) scale(sx, sy)
                     }
                     drawBitmap(it, 0f, 0f, null)
                 }
@@ -111,15 +117,24 @@ class PngMapView : View {
     }
 
     /**
+     * 设置地图（位图未压缩时使用，兼容 2D 页面：地图原始尺寸即位图尺寸）
+     */
+    fun setBitmap(bitmap: Bitmap?) {
+        setBitmap(bitmap, bitmap?.width?.toFloat() ?: 0f, bitmap?.height?.toFloat() ?: 0f)
+    }
+
+    /**
      * 设置地图
      *
-     * @param bitmap 实际参与绘制的位图（可能是解码压缩后的）
-     * @param drawScale 地图原始像素 / 位图实际像素，绘制时按该比例放大补偿
+     * @param bitmap 实际参与绘制的位图（可能是降低分辨率后的）
+     * @param mapWidth 地图原始像素宽（绘制时按 mapWidth/bitmap.width 补偿）
+     * @param mapHeight 地图原始像素高（绘制时按 mapHeight/bitmap.height 补偿）
      */
-    fun setBitmap(bitmap: Bitmap?, drawScale: Float = 1f) {
+    fun setBitmap(bitmap: Bitmap?, mapWidth: Float, mapHeight: Float) {
         // 交由 Glide 管理 Bitmap，不要手动 recycle
         mPngBitmap = bitmap
-        this.drawScale = if (drawScale > 0f) drawScale else 1f
+        this.mapWidth = if (mapWidth > 0f) mapWidth else bitmap?.width?.toFloat() ?: 0f
+        this.mapHeight = if (mapHeight > 0f) mapHeight else bitmap?.height?.toFloat() ?: 0f
         bitmapVersion++
         // 重置偏移
         offsetX = 0f
@@ -144,8 +159,11 @@ class PngMapView : View {
     /** 位图版本号（GL 侧判断是否需要重传纹理） */
     val pngBitmapVersion: Int get() = bitmapVersion
 
-    /** 解码缩放比（GL 侧绘制时补偿） */
-    val pngDrawScale: Float get() = drawScale
+    /** 地图原始像素宽（GL 侧绘制时用作四边形宽度） */
+    val pngMapWidth: Float get() = mapWidth
+
+    /** 地图原始像素高（GL 侧绘制时用作四边形高度） */
+    val pngMapHeight: Float get() = mapHeight
 
     val pngOffsetX: Float get() = offsetX
 
@@ -155,16 +173,16 @@ class PngMapView : View {
      * 获取地图位图宽度（地图原始像素尺寸，不是解码后位图的像素尺寸）
      */
     fun getBitmapWidth(): Int {
-        val bmp = mPngBitmap ?: return 0
-        return Math.round(bmp.width * drawScale)
+        if (mPngBitmap == null) return 0
+        return Math.round(mapWidth)
     }
 
     /**
      * 获取地图位图高度（地图原始像素尺寸，不是解码后位图的像素尺寸）
      */
     fun getBitmapHeight(): Int {
-        val bmp = mPngBitmap ?: return 0
-        return Math.round(bmp.height * drawScale)
+        if (mPngBitmap == null) return 0
+        return Math.round(mapHeight)
     }
 
     /**

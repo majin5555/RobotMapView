@@ -1157,8 +1157,12 @@ class MapOutline3DGL(
             mapHeight = mapData.height
         }
         if (res <= 0.0001f) res = 0.05f
-        // 地图元数据未就绪（尚未收到首帧激光数据）时不绘制
-        if (mapHeight <= 0f) return
+
+        // 注意：这里**不能**因为 mapHeight <= 0 就直接返回。
+        // 3D 建图页不加载底图，mapData.height 通常一直是 0（导航不一定下发地图元数据），
+        // 而网格是"屏幕固定格距 + 锚定世界原点"，只需要 world->pixel 这个仿射矩阵：
+        // height=0 时 py = -wy/res 仍然是合法变换，且与 updateMVPMatrix 用同一个 md.height，
+        // 因此网格与点云/机器人天然对齐。（扩展地图页只是碰巧 height>0 才"看起来正常"）
 
         // 世界坐标 -> 地图像素坐标：px=(wx-originX)/res, py=height-(wy-originY)/res
         gridWorldToPixel.reset()
@@ -1228,8 +1232,13 @@ class MapOutline3DGL(
 
     /**
      * 底图位图变化时重传纹理。
-     * 位图有可能是解码压缩后的（最大边 ≤ 3000），这里用 drawScale 还原成"地图原始像素"尺寸，
+     * 位图有可能是降采样后的（最大边 ≤ 3000），这里用"地图原始像素宽高"作为四边形尺寸，
      * 后续绘制仍然走 outerMatrix（像素→屏幕），因此与原逻辑的位置/尺寸完全一致。
+     *
+     * 纹理上传对齐：位图是 RGB_565（2 字节/像素），当宽度为奇数时每行字节数不是 4 的倍数，
+     * 而 GL 默认 UNPACK_ALIGNMENT=4，会导致每行错位 1 个纹素、整图沿对角线斜切。
+     * 这里在上传前把对齐临时设为 2（RGB565 行字节恒为偶数），上传后立即恢复为 4，
+     * 避免影响同一 context 内 overlay / 机器人 / 文字等 ARGB_8888 纹理。
      */
     private fun uploadPngIfNeeded(mapView: CreateMapView3D) {
         val bitmap = mapView.getPngBitmap() ?: return
@@ -1246,9 +1255,11 @@ class MapOutline3DGL(
             return
         }
 
-        val drawScale = mapView.getPngDrawScale()
-        pngQuadWidth = bitmap.width * drawScale
-        pngQuadHeight = bitmap.height * drawScale
+        // 四边形尺寸 = 地图原始像素宽高；取不到时退回位图尺寸
+        val mapWidth = mapView.getPngMapWidth()
+        val mapHeight = mapView.getPngMapHeight()
+        pngQuadWidth = if (mapWidth > 0f) mapWidth else bitmap.width.toFloat()
+        pngQuadHeight = if (mapHeight > 0f) mapHeight else bitmap.height.toFloat()
 
         if (pngTexture == 0) {
             val tex = IntArray(1)
@@ -1277,7 +1288,11 @@ class MapOutline3DGL(
             )
         }
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pngTexture)
+        // RGB565 位图宽为奇数时行字节数不是 4 的倍数，必须按 2 对齐，否则纹理会整体斜切
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 2)
         GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+        // 立即恢复默认值，避免影响同 context 内其它纹理上传
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
         pngTextureVersion = version
         pngBitmapRef = bitmap
@@ -1286,7 +1301,7 @@ class MapOutline3DGL(
     /**
      * 绘制底图。
      * 模型矩阵 = PngMapView矩阵 ∘ 平移(offset) ∘ 缩放(原始像素宽高)，
-     * 与 PngMapView.onDraw 的 canvas 变换顺序（concat(matrix) → translate(offset) → scale(drawScale)）一致；
+     * 与 PngMapView.onDraw 的 canvas 变换顺序（concat(matrix) → translate(offset) → scale(原始宽高/位图尺寸)）一致；
      * 矩阵取自 PngMapView 自身，保持扩展地图"增加区域"模式下底图不跟随拖动的原有行为。
      */
     private fun drawPng(mapView: CreateMapView3D) {
