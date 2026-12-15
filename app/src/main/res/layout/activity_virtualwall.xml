@@ -7,10 +7,43 @@
     <com.siasun.dianshi.view.MapView
         android:id="@+id/map_view"
         android:layout_width="match_parent"
-        android:layout_height="match_parent" />
+        android:layout_height="match_parent"
+        app:showVirtualWall="true" />
+
+    <!--编辑手势模式：移动 / 拉伸（仅编辑模式显示）-->
+    <RadioGroup
+        android:id="@+id/rg_edit_gesture"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:background="#CCFFFFFF"
+        android:orientation="horizontal"
+        android:paddingStart="8dp"
+        android:paddingEnd="8dp"
+        android:visibility="gone"
+        app:layout_constraintBottom_toTopOf="@id/footer"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent">
+
+        <RadioButton
+            android:id="@+id/rb_gesture_move"
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:checked="true"
+            android:text="移动"
+            android:textColor="@color/black" />
+
+        <RadioButton
+            android:id="@+id/rb_gesture_stretch"
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:text="拉伸"
+            android:textColor="@color/black" />
+
+    </RadioGroup>
 
     <!--Footer-->
     <androidx.constraintlayout.widget.ConstraintLayout
+        android:id="@+id/footer"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         app:layout_constraintBottom_toBottomOf="parent">
