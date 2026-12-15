@@ -10,6 +10,7 @@ import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.PointF
+import android.util.Log
 import android.view.MotionEvent
 import com.siasun.dianshi.bean.PointNew
 import java.lang.ref.WeakReference
@@ -23,8 +24,20 @@ import kotlin.math.sqrt
 class VirtualWallView(
     context: Context?, val parent: WeakReference<MapView>
 ) : SlamWareBaseView<MapView>(context, parent) {
-    private val LINE_WIDTH = 2f
-    private var radius = 5f
+    private val density: Float = context?.resources?.displayMetrics?.density ?: 1f
+
+    // 临时追踪日志，TAG 固定便于 logcat 过滤
+    private val TRACE = "VWallTrace"
+    // 仅当墙数量变化时才打印，避免 onDraw 刷屏
+    private var lastLoggedLineCount = -1
+
+    // 墙体与端帽尺寸统一用 dp，避免高 DPI 屏幕上过细
+    private val lineWidthPx = 2f * density
+    private val selectedLineWidthPx = 3f * density
+    // 端帽厚度是正常线宽的两倍，向墙内加厚，外缘仍严格贴端点
+    private val capThicknessPx = 4f * density
+    private val selectedCapThicknessPx = 5f * density
+    private val capHalfLengthPx = 6f * density
 
     private val PROPORTION = 1000//虚拟墙文件上的是毫米 在本地显示要除1000
     private val MIN_WALL_LENGTH = 100f // 最小虚拟墙长度（毫米），防止添加过短的虚拟墙
@@ -48,7 +61,15 @@ class VirtualWallView(
     // 编辑虚拟墙相关变量
     private var selectedLineIndex = -1
     private var isEditing = false
-    private var touchedPointIndex = -1 // 0-起点，1-终点
+    private var touchedPointIndex = -1 // 0-起点，1-终点，2-整条，-1-不拖动
+
+    // 轻点/拖动判定
+    private var isTapCandidate = false
+
+    // 编辑手势模式：持久状态，由 App 层工具栏切换。
+    // 默认 AUTO 保持旧调用方（只调用 setWorkMode、没有模式切换 UI 的页面）的行为不变：
+    // 按触摸位置自动区分整条/端点。显式设置为 MOVE/STRETCH 后才启用严格互斥。
+    private var editGestureMode = EditGestureMode.AUTO
 
     // 控制是否绘制
     private var isDrawingEnabled: Boolean = true
@@ -83,7 +104,8 @@ class VirtualWallView(
     }
 
     // 用于绘制虚线的路径效果
-    private val dashPathEffect: DashPathEffect = DashPathEffect(floatArrayOf(10f, 5f), 0f)
+    private val dashPathEffect: DashPathEffect =
+        DashPathEffect(floatArrayOf(10f * density, 5f * density), 0f)
 
     // 虚拟墙点击回调接口
     interface OnVirtualWallClickListener {
@@ -98,23 +120,57 @@ class VirtualWallView(
         this.virtualWallClickListener = listener
     }
 
-    // 伴生对象存储画笔，避免重复创建
-    companion object {
-        private val mPaint: Paint = Paint().apply {
-            isAntiAlias = true
-            color = Color.BLUE
-            strokeWidth = 1f
-            style = Paint.Style.STROKE
-        }
-
-        private val mSelectedPaint: Paint = Paint().apply {
-            isAntiAlias = true
-            style = Paint.Style.STROKE
-            color = Color.GREEN
-            strokeWidth = 4f
-        }
+    /**
+     * 编辑手势模式
+     * MOVE：平移整条，长度锁定；
+     * STRETCH：拉伸端点，另一端固定；
+     * AUTO：兼容态，按触摸位置自动区分整条/端点（默认值，供没有模式切换 UI 的旧页面使用）。
+     */
+    enum class EditGestureMode {
+        MOVE,
+        STRETCH,
+        AUTO
     }
 
+    /**
+     * 设置编辑手势模式（持久）。切换时重置进行中的手势，选中墙的端点样式随之变化。
+     */
+    fun setEditGestureMode(mode: EditGestureMode) {
+        if (editGestureMode == mode) return
+        editGestureMode = mode
+        // 模式切换时不允许残留上一次手势，避免跨模式拖拽
+        resetEditState()
+        isDragging = false
+        stopMapPanning()
+        postInvalidate()
+        Log.i(TRACE, "[${System.currentTimeMillis()}] setEditGestureMode=$mode lines=${lineCount()}")
+    }
+
+    // 实例级画笔，避免多个 MapView 共享状态
+    private val mPaint: Paint = Paint().apply {
+        isAntiAlias = true
+        color = Color.BLUE
+        strokeWidth = lineWidthPx
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.BUTT
+    }
+
+    private val mSelectedPaint: Paint = Paint().apply {
+        isAntiAlias = true
+        style = Paint.Style.STROKE
+        color = Color.GREEN
+        strokeWidth = selectedLineWidthPx
+        strokeCap = Paint.Cap.BUTT
+    }
+
+    // 端帽专用画笔：不带虚线效果，避免虚拟门的 pathEffect 把端帽打断
+    private val mCapPaint: Paint = Paint().apply {
+        isAntiAlias = true
+        style = Paint.Style.STROKE
+        color = Color.BLUE
+        strokeWidth = capThicknessPx
+        strokeCap = Paint.Cap.BUTT
+    }
 
     /***
      * 1重点虚拟墙
@@ -125,137 +181,209 @@ class VirtualWallView(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val mapView = parent.get() ?: return
-        if (isDrawingEnabled) {
-            if (virtualWall.LAYER.size > 0) virtualWall.LAYER[0].let { layer ->
-                mPaint.strokeWidth = LINE_WIDTH
-                mSelectedPaint.strokeWidth = 4f
-                val scaledRadius = radius
 
-                val lines = layer.LINE
-                val numLines = lines.size
-                if (numLines > 0) {
-                    val requiredSize = numLines * 4
-                    if (worldCoords.size < requiredSize) {
-                        worldCoords = FloatArray(requiredSize * 2)
-                        screenCoords = FloatArray(requiredSize * 2)
-                    }
+        val drawCount = lineCount()
+        if (drawCount != lastLoggedLineCount) {
+            Log.i(
+                TRACE,
+                "[${System.currentTimeMillis()}] onDraw lines=$drawCount (prev=$lastLoggedLineCount) " +
+                    "drawingEnabled=$isDrawingEnabled mode=$currentWorkMode"
+            )
+            lastLoggedLineCount = drawCount
+        }
 
-                    // Fill world coordinates
-                    for (i in 0 until numLines) {
-                        val line = lines[i]
-                        worldCoords[i * 4] = line.BEGIN.X / PROPORTION
-                        worldCoords[i * 4 + 1] = line.BEGIN.Y / PROPORTION
-                        worldCoords[i * 4 + 2] = line.END.X / PROPORTION
-                        worldCoords[i * 4 + 3] = line.END.Y / PROPORTION
-                    }
+        if (!isDrawingEnabled) return
 
-                    // Calculate transformation matrix
-                    val p0 = mapView.worldToScreen(0f, 0f)
-                    val p1 = mapView.worldToScreen(1f, 0f)
-                    val p2 = mapView.worldToScreen(0f, 1f)
-                    dstPoints[0] = p0.x; dstPoints[1] = p0.y
-                    dstPoints[2] = p1.x; dstPoints[3] = p1.y
-                    dstPoints[4] = p2.x; dstPoints[5] = p2.y
-
-                    transformMatrix.setPolyToPoly(srcPoints, 0, dstPoints, 0, 3)
-
-                    // Map all points
-                    transformMatrix.mapPoints(screenCoords, 0, worldCoords, 0, numLines * 2)
-
-                    for (i in 0 until numLines) {
-                        val line = lines[i]
-                        val startX = screenCoords[i * 4]
-                        val startY = screenCoords[i * 4 + 1]
-                        val endX = screenCoords[i * 4 + 2]
-                        val endY = screenCoords[i * 4 + 3]
-
-                        // 根据 CONFIG 值设置不同的画笔样式和颜色
-                        when (line.CONFIG) {
-                            1 -> {
-                                // 红色实线 重点虚拟墙
-                                mPaint.color = Color.RED
-                                mPaint.pathEffect = null
-                            }
-
-                            2 -> {
-                                // 红色虚线 虚拟门
-                                mPaint.color = Color.RED
-                                mPaint.pathEffect = dashPathEffect
-                            }
-
-                            3 -> {
-                                // 蓝色实线 普通虚拟墙
-                                mPaint.color = Color.BLUE
-                                mPaint.pathEffect = null
-                            }
-                        }
-
-                        // 如果是选中的线，使用选中画笔
-                        if (currentWorkMode == WorkMode.MODE_VIRTUAL_WALL_EDIT && i == selectedLineIndex) {
-                            canvas.drawLine(startX, startY, endX, endY, mSelectedPaint)
-
-                            // 绘制绿色实心端点圆
-                            val originalSelectedStyle = mSelectedPaint.style
-                            mSelectedPaint.style = Paint.Style.FILL
-                            canvas.drawCircle(startX, startY, scaledRadius, mSelectedPaint)
-                            canvas.drawCircle(endX, endY, scaledRadius, mSelectedPaint)
-                            mSelectedPaint.style = originalSelectedStyle
-                        } else {
-                            canvas.drawLine(startX, startY, endX, endY, mPaint)
-
-                            // 绘制实心端点圆
-                            val originalStyle = mPaint.style
-                            mPaint.style = Paint.Style.FILL
-                            canvas.drawCircle(startX, startY, scaledRadius, mPaint)
-                            canvas.drawCircle(endX, endY, scaledRadius, mPaint)
-                            mPaint.style = originalStyle
-                        }
-                    }
-                }
+        if (virtualWall.LAYER.isNotEmpty() && virtualWall.LAYER[0].LINE.isNotEmpty()) {
+            val layer = virtualWall.LAYER[0]
+            val lines = layer.LINE
+            val numLines = lines.size
+            val requiredSize = numLines * 4
+            if (worldCoords.size < requiredSize) {
+                worldCoords = FloatArray(requiredSize * 2)
+                screenCoords = FloatArray(requiredSize * 2)
             }
 
-            // 绘制正在创建的虚拟墙
-            if (isCreating && startPoint != null && currentPoint != null) {
-                mPaint.strokeWidth = LINE_WIDTH
-                when (selectedConfig) {
-                    1 -> {
-                        mPaint.color = Color.RED
-                        mPaint.pathEffect = null
-                    }
+            // 世界坐标（米）
+            for (i in 0 until numLines) {
+                val line = lines[i]
+                worldCoords[i * 4] = line.BEGIN.X / PROPORTION
+                worldCoords[i * 4 + 1] = line.BEGIN.Y / PROPORTION
+                worldCoords[i * 4 + 2] = line.END.X / PROPORTION
+                worldCoords[i * 4 + 3] = line.END.Y / PROPORTION
+            }
 
-                    2 -> {
-                        mPaint.color = Color.RED
-                        mPaint.pathEffect = dashPathEffect
-                    }
+            // 世界坐标 -> 屏幕坐标
+            val p0 = mapView.worldToScreen(0f, 0f)
+            val p1 = mapView.worldToScreen(1f, 0f)
+            val p2 = mapView.worldToScreen(0f, 1f)
+            dstPoints[0] = p0.x; dstPoints[1] = p0.y
+            dstPoints[2] = p1.x; dstPoints[3] = p1.y
+            dstPoints[4] = p2.x; dstPoints[5] = p2.y
+            transformMatrix.setPolyToPoly(srcPoints, 0, dstPoints, 0, 3)
+            transformMatrix.mapPoints(screenCoords, 0, worldCoords, 0, numLines * 2)
 
-                    3 -> {
-                        mPaint.color = Color.BLUE
-                        mPaint.pathEffect = null
-                    }
+            for (i in 0 until numLines) {
+                val line = lines[i]
+                val sx1 = screenCoords[i * 4]
+                val sy1 = screenCoords[i * 4 + 1]
+                val sx2 = screenCoords[i * 4 + 2]
+                val sy2 = screenCoords[i * 4 + 3]
+
+                val isSelected =
+                    currentWorkMode == WorkMode.MODE_VIRTUAL_WALL_EDIT && i == selectedLineIndex
+
+                if (isSelected) {
+                    mSelectedPaint.strokeWidth = selectedLineWidthPx
+                    mSelectedPaint.pathEffect = null
+                    mCapPaint.color = Color.GREEN
+                    // 端点统一为竖线端帽，当前是移动还是拉伸由工具栏按钮表达
+                    drawWallSegment(
+                        canvas, sx1, sy1, sx2, sy2,
+                        mSelectedPaint, mCapPaint, selectedCapThicknessPx
+                    )
+                } else {
+                    applyWallStyle(mPaint, line.CONFIG)
+                    mPaint.strokeWidth = lineWidthPx
+                    mCapPaint.color = mPaint.color
+                    drawWallSegment(
+                        canvas, sx1, sy1, sx2, sy2,
+                        mPaint, mCapPaint, capThicknessPx
+                    )
                 }
-                canvas.drawLine(
-                    startPoint!!.x, startPoint!!.y, currentPoint!!.x, currentPoint!!.y, mPaint
-                )
-                val scaledRadius = radius
-                // 绘制实心端点圆
-                val originalStyle = mPaint.style
-                mPaint.style = Paint.Style.FILL
-                canvas.drawCircle(startPoint!!.x, startPoint!!.y, scaledRadius, mPaint)
-                canvas.drawCircle(currentPoint!!.x, currentPoint!!.y, scaledRadius, mPaint)
-                mPaint.style = originalStyle
             }
         }
+
+        // 创建中的预览：线 + 端帽
+        if (isCreating && startPoint != null && currentPoint != null) {
+            val sx1 = startPoint!!.x
+            val sy1 = startPoint!!.y
+            val sx2 = currentPoint!!.x
+            val sy2 = currentPoint!!.y
+
+            applyWallStyle(mPaint, selectedConfig)
+            mPaint.strokeWidth = lineWidthPx
+            mCapPaint.color = mPaint.color
+            drawWallSegment(canvas, sx1, sy1, sx2, sy2, mPaint, mCapPaint, capThicknessPx)
+        }
+    }
+
+    /**
+     * 应用虚拟墙颜色/虚线样式。CONFIG: 1 重点墙, 2 虚拟门, 3 或未知 普通墙
+     */
+    private fun applyWallStyle(paint: Paint, config: Int) {
+        when (config) {
+            1 -> {
+                paint.color = Color.RED
+                paint.pathEffect = null
+            }
+
+            2 -> {
+                paint.color = Color.RED
+                paint.pathEffect = dashPathEffect
+            }
+
+            else -> {
+                paint.color = Color.BLUE
+                paint.pathEffect = null
+            }
+        }
+    }
+
+    /**
+     * 画一段虚拟墙：BUTT 线 + 两端向内绘制的竖线端帽。
+     * 端帽外缘严格落在端点上，加厚只向墙内增长，不改变视觉长度。
+     */
+    private fun drawWallSegment(
+        canvas: Canvas,
+        x1: Float, y1: Float, x2: Float, y2: Float,
+        linePaint: Paint,
+        capPaint: Paint,
+        capThickness: Float
+    ) {
+        val dx = x2 - x1
+        val dy = y2 - y1
+        val len = sqrt((dx * dx + dy * dy).toDouble()).toFloat()
+        if (len < 0.5f) return
+
+        val ux = dx / len
+        val uy = dy / len
+        val nx = -uy
+        val ny = ux
+
+        canvas.drawLine(x1, y1, x2, y2, linePaint)
+
+        val capT = minOf(capThickness, len / 2f).coerceAtLeast(1f)
+        val capH = minOf(capHalfLengthPx, maxOf(2f, len * 0.75f))
+        val halfT = capT / 2f
+        capPaint.strokeWidth = capT
+
+        // 起点帽：中心在 A + u*capT/2，线宽 capT，外缘正好在 A
+        canvas.drawLine(
+            x1 + ux * halfT - nx * capH,
+            y1 + uy * halfT - ny * capH,
+            x1 + ux * halfT + nx * capH,
+            y1 + uy * halfT + ny * capH,
+            capPaint
+        )
+        // 终点帽：外缘正好在 B
+        canvas.drawLine(
+            x2 - ux * halfT - nx * capH,
+            y2 - uy * halfT - ny * capH,
+            x2 - ux * halfT + nx * capH,
+            y2 - uy * halfT + ny * capH,
+            capPaint
+        )
+    }
+
+    /** 当前墙数量，用于日志 */
+    private fun lineCount(): Int = virtualWall.LAYER.firstOrNull()?.LINE?.size ?: 0
+
+    private fun resetEditState() {
+        isEditing = false
+        isDragging = false
+        isTapCandidate = false
+        touchedPointIndex = -1
+    }
+
+    /**
+     * 拉伸模式下把按下点吸附到最近端点，返回值一定是 0 或 1，绝不会是 2。
+     * 这样拉伸模式天然无法整条平移。
+     */
+    private fun snapToNearestEndpoint(lineIndex: Int, point: PointF): Int {
+        val mapView = parent.get() ?: return 0
+        if (virtualWall.LAYER.isEmpty()) return 0
+        if (lineIndex !in virtualWall.LAYER[0].LINE.indices) return 0
+        val line = virtualWall.LAYER[0].LINE[lineIndex]
+        val start = mapView.worldToScreen(line.BEGIN.X / PROPORTION, line.BEGIN.Y / PROPORTION)
+        val end = mapView.worldToScreen(line.END.X / PROPORTION, line.END.Y / PROPORTION)
+        val dxStart = point.x - start.x
+        val dyStart = point.y - start.y
+        val distStart = sqrt((dxStart * dxStart + dyStart * dyStart).toDouble()).toFloat()
+        val dxEnd = point.x - end.x
+        val dyEnd = point.y - end.y
+        val distEnd = sqrt((dxEnd * dxEnd + dyEnd * dyEnd).toDouble()).toFloat()
+        return if (distStart <= distEnd) 0 else 1
     }
 
     /**
      * 设置虚拟墙
      */
     fun setVirtualWall(virtualWall: VirtualWallNew) {
+        val oldLines = this.virtualWall.LAYER.firstOrNull()?.LINE?.size ?: 0
+        val newLines = virtualWall.LAYER.firstOrNull()?.LINE?.size ?: 0
+        Log.i(
+            TRACE,
+            "[${System.currentTimeMillis()}] setVirtualWall REPLACE oldLines=$oldLines -> newLines=$newLines " +
+                "oldObj=${System.identityHashCode(this.virtualWall)} newObj=${System.identityHashCode(virtualWall)}"
+        )
         this.virtualWall = virtualWall
         // 确保至少有一个图层
         if (this.virtualWall.LAYER.isEmpty()) {
             this.virtualWall.LAYER.add(VirWallLayerNew(ArrayList(), 0, 0))
         }
+        selectedLineIndex = -1
+        resetEditState()
         postInvalidate()
     }
 
@@ -264,22 +392,14 @@ class VirtualWallView(
      */
     fun setWorkMode(mode: WorkMode) {
         currentWorkMode = mode
-        // 重置状态
-        if (mode != WorkMode.MODE_VIRTUAL_WALL_ADD) {
-            isCreating = false
-            startPoint = null
-            currentPoint = null
-        }
-        if (mode != WorkMode.MODE_VIRTUAL_WALL_EDIT) {
-            selectedLineIndex = -1
-            isEditing = false
-            touchedPointIndex = -1
-        }
-        if (mode != WorkMode.MODE_VIRTUAL_WALL_TYPE_EDIT) {
-            selectedLineIndex = -1
-        }
+        isCreating = false
+        startPoint = null
+        currentPoint = null
+        selectedLineIndex = -1
+        resetEditState()
         stopMapPanning()
         postInvalidate()
+        Log.i(TRACE, "[${System.currentTimeMillis()}] setWorkMode=$mode lines=${lineCount()}")
     }
 
     /**
@@ -293,19 +413,9 @@ class VirtualWallView(
      * 确认编辑虚拟墙
      */
     fun confirmEditVirtualWall() {
-        // 可以在这里添加保存编辑的逻辑
         selectedLineIndex = -1
-        isEditing = false
-        touchedPointIndex = -1
-    }
-
-    /**
-     * 检查点是否在圆内
-     */
-    private fun isPointInCircle(point: PointF, center: PointF, radius: Float): Boolean {
-        val dx = point.x - center.x
-        val dy = point.y - center.y
-        return dx * dx + dy * dy <= radius * radius
+        resetEditState()
+        postInvalidate()
     }
 
     /**
@@ -641,7 +751,7 @@ class VirtualWallView(
      */
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val mapView = parent.get() ?: return false
-        
+
         // 处理多点触控（如双指缩放地图）
         if (event.pointerCount > 1) {
             // 当有多指触摸时，取消当前所有的虚拟墙编辑/创建操作
@@ -653,14 +763,12 @@ class VirtualWallView(
                 postInvalidate()
             }
             if (isEditing) {
-                isEditing = false
-                isDragging = false
                 selectedLineIndex = -1
-                touchedPointIndex = -1
+                resetEditState()
                 stopMapPanning()
                 postInvalidate()
             }
-            
+
             // 将事件传递给地图处理手势（如缩放、平移等）
             mapView.processMapGestures(event)
             return true
@@ -778,6 +886,12 @@ class VirtualWallView(
                         virtualWall.LAYER[0].LINE.add(newLine)
                         virtualWall.LAYER[0].LINESUM = virtualWall.LAYER[0].LINE.size
                         wallCreated = true
+                        Log.i(
+                            TRACE,
+                            "[${System.currentTimeMillis()}] ADD created index=${newLine.LINENUM} config=$selectedConfig " +
+                                "begin=(${newLine.BEGIN.X},${newLine.BEGIN.Y}) end=(${newLine.END.X},${newLine.END.Y}) " +
+                                "lines=${lineCount()} obj=${System.identityHashCode(virtualWall)}"
+                        )
                     }
 
                     // 重置状态
@@ -787,6 +901,11 @@ class VirtualWallView(
                 }
                 isCreating = false
 
+                Log.i(
+                    TRACE,
+                    "[${System.currentTimeMillis()}] ADD_UP wallCreated=$wallCreated lines=${lineCount()} " +
+                        "obj=${System.identityHashCode(virtualWall)}"
+                )
                 // 如果创建了虚拟墙，消费事件；否则不消费，允许地图拖拽
                 return wallCreated // 只有创建了虚拟墙才消费事件
             }
@@ -802,29 +921,48 @@ class VirtualWallView(
             MotionEvent.ACTION_DOWN -> {
                 val touchPoint = PointF(event.x, event.y)
                 selectedLineIndex = findNearestLine(touchPoint)
-                if (selectedLineIndex != -1) {
-                    isEditing = true
-                    isDragging = false
-                    initialTouchX = event.x
-                    initialTouchY = event.y
-                    
-                    val worldPoint = mapView.screenToWorld(event.x, event.y)
-                    lastWorldX = worldPoint.x
-                    lastWorldY = worldPoint.y
-                    
-                    touchedPointIndex = findTouchedPoint(selectedLineIndex, touchPoint)
-                    postInvalidate()
-                    return true // 消费事件
+                if (selectedLineIndex == -1) return false
+
+                isEditing = true
+                isDragging = false
+                isTapCandidate = true
+                initialTouchX = event.x
+                initialTouchY = event.y
+
+                val worldPoint = mapView.screenToWorld(event.x, event.y)
+                lastWorldX = worldPoint.x
+                lastWorldY = worldPoint.y
+
+                // 严格互斥：显式指定模式时，判定在按下前已由工具栏确定，不随触摸位置变化。
+                // AUTO 为兼容态，保持原逻辑：按触摸位置自动区分整条/端点。
+                touchedPointIndex = when (editGestureMode) {
+                    // 平移：永远锁定整条，长度保持不变
+                    EditGestureMode.MOVE -> 2
+                    // 拉伸：永远锁到某个端点（按墙身则吸附最近端点），绝不平移整条
+                    EditGestureMode.STRETCH -> snapToNearestEndpoint(selectedLineIndex, touchPoint)
+                    // 兼容：没有模式切换 UI 的页面仍按原逻辑自动判定
+                    EditGestureMode.AUTO -> findTouchedPoint(selectedLineIndex, touchPoint)
                 }
+                Log.i(
+                    TRACE,
+                    "[${System.currentTimeMillis()}] EDIT_DOWN line=$selectedLineIndex mode=$editGestureMode " +
+                        "touchedPoint=$touchedPointIndex down=(${event.x},${event.y}) lines=${lineCount()}"
+                )
+                postInvalidate()
+                return true // 消费事件
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (isEditing && selectedLineIndex != -1 && touchedPointIndex != -1) {
+                if (isEditing && selectedLineIndex != -1 &&
+                    virtualWall.LAYER.isNotEmpty() &&
+                    selectedLineIndex < virtualWall.LAYER[0].LINE.size
+                ) {
                     if (!isDragging) {
                         val dx = Math.abs(event.x - initialTouchX)
                         val dy = Math.abs(event.y - initialTouchY)
                         if (dx > touchSlop || dy > touchSlop) {
                             isDragging = true
+                            isTapCandidate = false
                             // 消除 touchSlop 带来的初始跳跃
                             val worldPoint = mapView.screenToWorld(event.x, event.y)
                             lastWorldX = worldPoint.x
@@ -832,14 +970,14 @@ class VirtualWallView(
                         }
                     }
 
-                    if (isDragging) {
+                    if (isDragging && touchedPointIndex != -1) {
                         val line = virtualWall.LAYER[0].LINE[selectedLineIndex]
                         val worldPoint = mapView.screenToWorld(event.x, event.y)
                         val dx = worldPoint.x - lastWorldX
                         val dy = worldPoint.y - lastWorldY
                         lastWorldX = worldPoint.x
                         lastWorldY = worldPoint.y
-                        
+
                         lastEventX = event.x
                         lastEventY = event.y
 
@@ -899,13 +1037,27 @@ class VirtualWallView(
                 }
             }
 
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_UP -> {
                 stopMapPanning()
-                // 编辑完成后检查长度
-                if (selectedLineIndex != -1 && selectedLineIndex < virtualWall.LAYER[0].LINE.size) {
-                    val line = virtualWall.LAYER[0].LINE[selectedLineIndex]
+                if (selectedLineIndex == -1 || virtualWall.LAYER.isEmpty() ||
+                    selectedLineIndex >= virtualWall.LAYER[0].LINE.size
+                ) {
+                    resetEditState()
+                    return false
+                }
 
-                    // 直接使用世界坐标计算长度（毫米）
+                val line = virtualWall.LAYER[0].LINE[selectedLineIndex]
+                Log.i(
+                    TRACE,
+                    "[${System.currentTimeMillis()}] EDIT_UP line=$selectedLineIndex dragging=$isDragging " +
+                        "tap=$isTapCandidate mode=$editGestureMode lines=${lineCount()}"
+                )
+
+                if (!isDragging && isTapCandidate) {
+                    // 轻点仅选中，编辑方式由当前手势模式决定
+                    postInvalidate()
+                } else if (isDragging) {
+                    // 编辑完成后检查长度
                     val length = sqrt(
                         (line.END.X - line.BEGIN.X).toDouble()
                             .pow(2.0) + (line.END.Y - line.BEGIN.Y).toDouble().pow(2.0)
@@ -913,17 +1065,31 @@ class VirtualWallView(
 
                     // 如果长度小于最小值，删除该虚拟墙
                     if (length < MIN_WALL_LENGTH) {
+                        Log.w(
+                            TRACE,
+                            "[${System.currentTimeMillis()}] DELETE_SHORT_WALL index=$selectedLineIndex " +
+                                "lengthMm=$length linesBefore=${lineCount()}"
+                        )
                         virtualWall.LAYER[0].LINE.removeAt(selectedLineIndex)
                         virtualWall.LAYER[0].LINESUM = virtualWall.LAYER[0].LINE.size
                         // 更新线条编号
                         for ((index, lineItem) in virtualWall.LAYER[0].LINE.withIndex()) {
                             lineItem.LINENUM = index + 1
                         }
+                        selectedLineIndex = -1
                         postInvalidate()
                     }
                 }
-                isEditing = false
-                return false // 不消费事件，允许地图拖拽
+
+                resetEditState()
+                return true // 已处理墙体触摸，阻止地图手势
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                stopMapPanning()
+                val consumed = selectedLineIndex != -1
+                resetEditState()
+                return consumed
             }
         }
         return false // 不消费事件
@@ -937,6 +1103,10 @@ class VirtualWallView(
             val touchPoint = PointF(event.x, event.y)
             val lineIndex = findNearestLine(touchPoint)
             if (lineIndex != -1) {
+                Log.w(
+                    TRACE,
+                    "[${System.currentTimeMillis()}] DELETE_MODE index=$lineIndex linesBefore=${lineCount()}"
+                )
                 // 删除选中的虚拟墙
                 virtualWall.LAYER[0].LINE.removeAt(lineIndex)
                 virtualWall.LAYER[0].LINESUM = virtualWall.LAYER[0].LINE.size
@@ -959,6 +1129,11 @@ class VirtualWallView(
         
         stopMapPanning()
 
+        Log.w(
+            TRACE,
+            "[${System.currentTimeMillis()}] DETACHED clear lines=${lineCount()} obj=${System.identityHashCode(virtualWall)}"
+        )
+
         // 清理虚拟墙数据
         virtualWall.LAYER.forEach { it.LINE.clear() }
         virtualWall.LAYER.clear()
@@ -970,8 +1145,7 @@ class VirtualWallView(
 
         // 清理编辑虚拟墙相关变量
         selectedLineIndex = -1
-        isEditing = false
-        touchedPointIndex = -1
+        resetEditState()
 
         // 清理父引用
         parent.clear()
