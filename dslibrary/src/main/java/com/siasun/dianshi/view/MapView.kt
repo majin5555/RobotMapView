@@ -1734,6 +1734,14 @@ class MapView(context: Context, private val attrs: AttributeSet) : ShapeFrameLay
 
 
     /**
+     * 设置顶视觉路线勾选状态变化监听器
+     * 回调参数为是否勾选，传 null 可移除监听
+     */
+    fun setOnTopViewPathCheckedChangeListener(listener: ((Boolean) -> Unit)?) {
+        mLegendView?.setOnTopViewPathCheckedChangeListener(listener)
+    }
+
+    /**
      * 设置过门删除监听器
      */
     fun setOnCrossDoorLineClickListener(listener: CrossDoorView.OnCrossDoorLineClickListener?) {

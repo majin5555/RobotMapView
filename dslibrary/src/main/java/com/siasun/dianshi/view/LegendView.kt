@@ -18,6 +18,7 @@ class LegendView(context: Context, attrs: AttributeSet, parent: WeakReference<Ma
     LinearLayout(context) {
     private lateinit var mBinding: MapViewLegendBinding
     private val parentRef: WeakReference<MapView> = parent
+    private var onTopViewPathCheckedChangeListener: ((Boolean) -> Unit)? = null
 
     /**
      * 初始化
@@ -76,6 +77,7 @@ class LegendView(context: Context, attrs: AttributeSet, parent: WeakReference<Ma
             } else {
                 parentRef.get()?.mTopViewPathView?.setDrawingEnabled(false) // 禁用绘制
             }
+            onTopViewPathCheckedChangeListener?.invoke(isChecked)
         }
         //避让点
         mBinding.cbStations.setOnCheckedChangeListener { _, isChecked ->
@@ -266,10 +268,17 @@ class LegendView(context: Context, attrs: AttributeSet, parent: WeakReference<Ma
         mBinding.cbUpLaserPointCloud.isChecked = isShow
     }
 
+    /**
+     * 设置顶视觉路线勾选状态变化监听器，传 null 可移除监听
+     */
+    fun setOnTopViewPathCheckedChangeListener(listener: ((Boolean) -> Unit)?) {
+        onTopViewPathCheckedChangeListener = listener
+    }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         // 清理所有监听器，防止内存泄漏
+        onTopViewPathCheckedChangeListener = null
         mBinding.cbUpLaserPointCloud.setOnCheckedChangeListener(null)
         mBinding.cbLowerLaserPointCloud.setOnCheckedChangeListener(null)
         mBinding.cbVirtualWall.setOnCheckedChangeListener(null)
