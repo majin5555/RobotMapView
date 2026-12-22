@@ -140,6 +140,16 @@ class MapView(context: Context, private val attrs: AttributeSet) : ShapeFrameLay
     private var isViewLocked = false
 
     /**
+     * 获取图例视图
+     */
+    fun getLegendView(): LegendView? = mLegendView
+
+    /**
+     * 获取 PNG 地图视图
+     */
+    fun getPngMapView(): PngMapView? = mPngMapView
+
+    /**
      * 获取地图位图宽度
      */
     fun getPngBitmapWidth(): Int {
