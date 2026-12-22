@@ -258,6 +258,104 @@ class LegendView(context: Context, attrs: AttributeSet, parent: WeakReference<Ma
         }
     }
 
+    /**
+     * 设置上激光点云勾选状态
+     */
+    fun setUpLaserPointCloudChecked(isChecked: Boolean) {
+        mBinding.cbUpLaserPointCloud.isChecked = isChecked
+    }
+
+    /**
+     * 设置下激光点云勾选状态
+     */
+    fun setLowerLaserPointCloudChecked(isChecked: Boolean) {
+        mBinding.cbLowerLaserPointCloud.isChecked = isChecked
+    }
+
+    /**
+     * 设置虚拟墙勾选状态
+     */
+    fun setVirtualWallChecked(isChecked: Boolean) {
+        mBinding.cbVirtualWall.isChecked = isChecked
+    }
+
+    /**
+     * 设置顶视觉路线勾选状态，状态变化时触发已有回调
+     */
+    fun setTopViewPathChecked(isChecked: Boolean) {
+        mBinding.cbTopViewPath.isChecked = isChecked
+    }
+
+    /**
+     * 设置避让点勾选状态
+     */
+    fun setStationsChecked(isChecked: Boolean) {
+        mBinding.cbStations.isChecked = isChecked
+    }
+
+    /**
+     * 设置同层切换点勾选状态
+     */
+    fun setSameSwitchStationChecked(isChecked: Boolean) {
+        mBinding.cbSameSwitchStation.isChecked = isChecked
+    }
+
+    /**
+     * 设置 RFID 勾选状态
+     */
+    fun setRfIdChecked(isChecked: Boolean) {
+        mBinding.cbRfId.isChecked = isChecked
+    }
+
+    /**
+     * 设置上线点勾选状态
+     */
+    fun setOnlinePoseChecked(isChecked: Boolean) {
+        mBinding.cbOnlinePose.isChecked = isChecked
+    }
+
+    /**
+     * 设置充电站勾选状态
+     */
+    fun setChargeStationChecked(isChecked: Boolean) {
+        mBinding.cbChargeStation.isChecked = isChecked
+    }
+
+    /**
+     * 设置乘梯点勾选状态
+     */
+    fun setElevatorChecked(isChecked: Boolean) {
+        mBinding.cbElevator.isChecked = isChecked
+    }
+
+    /**
+     * 设置定位区域勾选状态
+     */
+    fun setPositingAreaChecked(isChecked: Boolean) {
+        mBinding.cbPositingArea.isChecked = isChecked
+    }
+
+    /**
+     * 设置清扫区域勾选状态
+     */
+    fun setAreaChecked(isChecked: Boolean) {
+        mBinding.cbArea.isChecked = isChecked
+    }
+
+    /**
+     * 设置路径勾选状态
+     */
+    fun setWorldPathChecked(isChecked: Boolean) {
+        mBinding.cbWorldPath.isChecked = isChecked
+    }
+
+    /**
+     * 设置混行区勾选状态
+     */
+    fun setMixAreaChecked(isChecked: Boolean) {
+        mBinding.cbMixArea.isChecked = isChecked
+    }
+
     fun setShowBottomLaser(isShow: Boolean) {
         mBinding.cbLowerLaserPointCloud.isVisible = isShow
         mBinding.cbLowerLaserPointCloud.isChecked = isShow
