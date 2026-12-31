@@ -124,6 +124,7 @@ class MapView(context: Context, private val attrs: AttributeSet) : ShapeFrameLay
     var mPathView: PathView? = null//路线PP 接收PP返回的路线
     var mRobotView: RobotView? = null //机器人图标
     var mWorkIngPathView: WorkIngPathView? = null //机器人工作路径
+    var mRobotTrackPointView: RobotTrackPointView? = null //车体坐标轨迹点
     var mDragPositioningView: DragPositioningView? = null //拖拽定位view
     var mReflectMapView: ReflectMapView? = null //反光板地图view
     var mInspectionView: InspectionView? = null //巡检点
@@ -307,6 +308,10 @@ class MapView(context: Context, private val attrs: AttributeSet) : ShapeFrameLay
             if (getBoolean(R.styleable.MapView_showWorkingPath, false)) {
                 mWorkIngPathView = WorkIngPathView(context, mMapView)
                 addMapLayers(mWorkIngPathView)
+            }
+            if (getBoolean(R.styleable.MapView_showRobotTrackPoint, false)) {
+                mRobotTrackPointView = RobotTrackPointView(context, mMapView)
+                addMapLayers(mRobotTrackPointView)
             }
             if (getBoolean(R.styleable.MapView_showRemoveNoise, false)) {
                 mRemoveNoiseView = RemoveNoiseView(context, mMapView)
@@ -638,6 +643,7 @@ class MapView(context: Context, private val attrs: AttributeSet) : ShapeFrameLay
         mPathView = null
         mRobotView = null
         mWorkIngPathView = null
+        mRobotTrackPointView = null
         mMapNameView = null
         mCrossView = null
         mDragPositioningView = null
@@ -1238,6 +1244,7 @@ class MapView(context: Context, private val attrs: AttributeSet) : ShapeFrameLay
             mMapNameView?.setAgvZ(dParams[8])
         }
         mRobotView?.setAgvData(dParams)
+        mRobotTrackPointView?.addPose(dParams[0].toFloat(), dParams[1].toFloat())
         // 更新全局robotPose，供其他视图使用
         if (robotPose.size >= 6) {
             robotPose[0] = dParams[0].toFloat()
@@ -1662,6 +1669,21 @@ class MapView(context: Context, private val attrs: AttributeSet) : ShapeFrameLay
      * 清空有任务下的路线
      */
     fun clearCarPath() = mWorkIngPathView?.clearCarPath()
+
+    /**
+     * 开始记录车体坐标轨迹点（每 50cm 记录一个点）
+     */
+    fun startRobotTrackRecording() = mRobotTrackPointView?.startRecording()
+
+    /**
+     * 停止记录车体坐标轨迹点
+     */
+    fun stopRobotTrackRecording() = mRobotTrackPointView?.stopRecording()
+
+    /**
+     * 清空车体坐标轨迹点
+     */
+    fun clearRobotTrackPoints() = mRobotTrackPointView?.clear()
 
 
     /**

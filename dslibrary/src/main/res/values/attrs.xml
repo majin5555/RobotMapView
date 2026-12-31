@@ -47,6 +47,8 @@
         <attr name="showRobot" default="false" format="boolean" />
         <!--工作路径-->
         <attr name="showWorkingPath" default="false" format="boolean" />
+        <!--车体坐标轨迹点-->
+        <attr name="showRobotTrackPoint" default="false" format="boolean" />
         <!--噪点擦除-->
         <attr name="showRemoveNoise" default="false" format="boolean" />
         <!--拖拽定位-->
